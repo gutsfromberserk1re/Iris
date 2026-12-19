@@ -24,6 +24,7 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::f32::consts::PI;
+use std::io::Write;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -32,6 +33,26 @@ use eframe::egui::{
     self, pos2, vec2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
     Galley, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
 };
+
+// ---------------------------------------------------------------- diagnostics
+/// Write diagnostics to a file even in Windows release builds (where the console is hidden).
+fn diagnostic_log_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("island-crash.log")
+}
+
+fn log_diagnostic(message: &str) {
+    let path = diagnostic_log_path();
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{:?}] {message}", SystemTime::now());
+    }
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        log_diagnostic(&format!("PANIC: {info}\n{backtrace}"));
+    }));
+}
 
 // ---------------------------------------------------------------- settings
 const RESOLUTIONS: [&str; 4] = ["720P", "1080P", "1440P", "4K"];
@@ -244,7 +265,7 @@ fn spawn_hotkeys(tx: Sender<Cmd>, ctx: egui::Context) {
             _ => {}
         });
         if let Err(e) = result {
-            eprintln!("global key listener failed: {e:?}");
+            log_diagnostic(&format!("Global keyboard listener failed: {e:?}"));
         }
     });
 }
@@ -398,6 +419,8 @@ struct Island {
     fonts: Fonts,
     positioned: bool,
     passthrough: bool,
+    passthrough_initialized: bool,
+    frame_now: f64,
     rng: u64,
 
     // visibility state
@@ -452,7 +475,9 @@ impl Island {
             last_t: 0.0,
             fonts,
             positioned: false,
-            passthrough: true,
+            passthrough: false,
+            passthrough_initialized: false,
+            frame_now: 0.0,
             rng: seed | 1,
             holding: false,
             docked: false,
@@ -883,12 +908,16 @@ impl eframe::App for Island {
         [0.0, 0.0, 0.0, 0.0] // fully transparent window background
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    /// Update application state before each UI pass. This is also called while
+    /// the overlay is hidden, so global hotkeys can wake it without repainting
+    /// an invisible window continuously.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = self.t0.elapsed().as_secs_f64();
-        let dt = (now - self.last_t).min(0.05);
+        let dt = (now - self.last_t).clamp(0.0, 0.05);
         self.last_t = now;
+        self.frame_now = now;
 
-        // center the window at the top of the screen once the monitor size is known
+        // Center the window at the top of the screen once the monitor size is known.
         if !self.positioned {
             if let Some(ms) = ctx.input(|i| i.viewport().monitor_size) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos2((ms.x - W) / 2.0, 0.0)));
@@ -898,7 +927,7 @@ impl eframe::App for Island {
             }
         }
 
-        // hotkey commands
+        // Hotkey commands.
         while let Ok(cmd) = self.rx.try_recv() {
             self.on_cmd(cmd, now);
         }
@@ -907,7 +936,7 @@ impl eframe::App for Island {
             self.sync(now);
         }
 
-        // advance all tweens
+        // Advance all tweens.
         for t in [
             &mut self.slide_t, &mut self.bar_t, &mut self.dd_t, &mut self.hov_i, &mut self.hov_a,
             &mut self.col_t, &mut self.breath_t, &mut self.wave_t, &mut self.act_t,
@@ -915,13 +944,13 @@ impl eframe::App for Island {
             t.step(now);
         }
 
-        // dropdown finished fading out -> forget it
+        // Dropdown finished fading out -> forget it.
         if self.dd.is_some() && !self.dd_open && !self.dd_t.active {
             self.dd = None;
             self.hover = -1;
         }
 
-        // waveform: only moves while recording, otherwise eases down to flat
+        // Waveform: only moves while recording, otherwise eases down to flat.
         if now >= self.next_level_change {
             for i in 0..BARS {
                 self.level_targets[i] =
@@ -934,7 +963,7 @@ impl eframe::App for Island {
             self.levels[i] += (self.level_targets[i] - self.levels[i]) * k;
         }
 
-        // input (only does anything while the settings bar is open)
+        // Input (only does anything while the settings bar is open).
         let (pos, pressed, notches) = ctx.input(|i| {
             let mut notches = 0.0_f32;
             for e in &i.events {
@@ -961,40 +990,54 @@ impl eframe::App for Island {
             }
         }
 
-        // click-through everywhere except while the settings bar is open
-        let want_passthrough = !self.settings_open;
-        if want_passthrough != self.passthrough {
-            self.passthrough = want_passthrough;
-            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(want_passthrough));
+        // Keep the initial window interactive until the first egui UI pass.
+        // Applying passthrough as a ViewportBuilder startup option has caused
+        // transparent overlay windows to become invisible on some Windows setups.
+        if self.passthrough_initialized {
+            let want_passthrough = !self.settings_open;
+            if want_passthrough != self.passthrough {
+                self.passthrough = want_passthrough;
+                ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(want_passthrough));
+            }
         }
 
-        // paint
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
-            let mut painter = ui.painter().clone();
-            self.paint(&mut painter, now);
-        });
-
-        // keep frames flowing (paced by vsync = monitor refresh rate) only while something is visible;
-        // fully slid out -> stop; a hotkey wakes us again
+        // Keep frames flowing only while something is visible; a global hotkey
+        // wakes the app again through the cloned egui context.
         let hidden = !self.shown_state && !self.slide_t.active && self.slide_t.x <= 0.0;
         if !hidden {
             ctx.request_repaint();
         }
     }
+
+    /// Paint the overlay. egui 0.34+ separates app logic from UI painting.
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            let mut painter = ui.painter().clone();
+            self.paint(&mut painter, self.frame_now);
+        });
+
+        // The first egui UI pass has now been constructed. Only now request the
+        // initial click-through state; settings can still request interaction.
+        if !self.passthrough_initialized {
+            let passthrough = !self.settings_open;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::MousePassthrough(passthrough));
+            self.passthrough = passthrough;
+            self.passthrough_initialized = true;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- main
-fn main() -> eframe::Result {
+fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([W, H])
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
             .with_resizable(false)
-            .with_taskbar(false)
-            .with_mouse_passthrough(true),
-        vsync: true,
+            .with_taskbar(false),
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
 
@@ -1007,4 +1050,11 @@ fn main() -> eframe::Result {
             Ok(Box::new(Island::new(cc, rx)))
         }),
     )
+}
+
+fn main() {
+    install_panic_hook();
+    if let Err(error) = run() {
+        log_diagnostic(&format!("Island failed to start or stopped with an error: {error}"));
+    }
 }
