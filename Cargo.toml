@@ -1,10 +1,11 @@
 [package]
 name = "island"
 version = "0.1.0"
-edition = "2021"
+edition = "2026"
 
 [dependencies]
-eframe = { version = "0.33.3", default-features = false, features = ["glow", "default_fonts", "x11"] }
+# 0.37+ includes the Glow compatibility-profile fallback for older Windows GPUs.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "x11"] }
 rdev = "0.5.3"
 
 [profile.release]
